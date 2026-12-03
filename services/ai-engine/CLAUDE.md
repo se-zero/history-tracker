@@ -68,6 +68,9 @@ BACKGROUND 호출은 `OPENAI_BACKGROUND_CONCURRENCY` 게이트로 동시 요청 
 바꾸기 전에 `history.retry`를 먼저 지운다(`docs/deployment.md`).
 JSON 파싱 실패(malformed)는 재시도·replay가 무의미하므로 DLQ가 아닌 별도 inspect 큐
 `history.parking`으로 보낸다(운영자 수동 확인용). 재발행은 소비 채널과 분리된 별도 채널에서 한다.
+재시도·replay로 늦게 돌아온 이벤트가 더 새 상태를 덮지 않게, Issue·Document는 노드에 저장된 `occurredAt`보다
+이른 이벤트의 속성·담당자·섹션 쓰기를 건너뛴다 — `graph/writes.py`의 `upsert_issue`·`upsert_document`가 쿼리 안에서
+판정해 돌려주고, `event_handler.py`가 `옛 스냅샷 건너뜀` INFO 로그를 남긴다. 누적 관계는 옛 이벤트에서도 만든다.
 
 해제·삭제 뒤 이벤트 차단: 연동 해제(`DELETE …/sources/{source}?integration_id=`)와 프로젝트 삭제는 노드를 지우기
 **전에** tombstone을 남긴다(`graph/ingest_tombstones.py`). consumer(`_process_event` 맨 앞)·`handle()`·

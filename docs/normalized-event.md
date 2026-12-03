@@ -307,7 +307,8 @@ Notion이 첫 사례다(`docs/notion-integration.md`). 한 페이지가 수만 �
   **checkpoint를 전진시키지 않는다** → 다음 수집에서 다시 적재된다. 커넥터는 이 예외를 삼키면 안 된다
   (삼키면 영구 누락).
 - 브로커 발행은 worker의 릴레이가 1초마다 id 순으로 한다. 브로커가 거부한 행은 그 행만 빼서 간격을 늘려 가며
-  혼자 재시도하므로(같은 소스의 뒤 이벤트보다 늦게 도착할 수 있다), 중복과 순서 뒤바뀜은 멱등 MERGE에 기댄다.
+  혼자 재시도하므로(같은 소스의 뒤 이벤트보다 늦게 도착할 수 있다), 중복은 멱등 MERGE에, 순서 뒤바뀜은
+  소비 측의 `occurredAt` 비교(아래 소비 규약)에 기댄다.
 - 큐는 프로젝트별(`history.project.<projectId>`)이고 릴레이가 배치마다 선언해 기본 익스체인지로 발행한다.
   소스는 큐 이름에 들어가지 않으므로 새 소스를 추가해도 브로커 설정이 불변이다. JSON 포맷은 이전과 동일하다.
 - checkpoint 전진 기준은 그 배치의 **최대 `occurredAt`**이며, cursor는 과거로 되돌아가지 않는다.
@@ -318,6 +319,12 @@ Notion이 첫 사례다(`docs/notion-integration.md`). 한 페이지가 수만 �
 - 같은 프로젝트의 이벤트는 직렬 처리(노드 경합·Actor race 방지), 프로젝트 간은 병렬이다.
 - 모든 쓰기는 `(project_id, 자연키)` 복합키 MERGE라(Issue는 `(project_id, source, external_id)`)
   **재발행은 멱등**이다. 커넥터는 중복 발행을 두려워하지 말고 누락을 두려워해야 한다.
+- Issue·Document 이벤트는 그 시점의 전체 상태라, 노드에 저장된 `occurredAt`보다 **이른** 이벤트는 늦게 도착한
+  옛 기록으로 보고 속성·담당자(`ASSIGNED_TO`)·섹션(`DocumentSection`)을 덮어쓰지 않는다. 같은 시각이면 다시
+  쓴다(중복 배달, 속성만 쓰고 실패한 이벤트의 재시도). 누적 관계(`CREATED`·`WROTE`·`CHILD_OF`·`EDITED`·
+  `DESCRIBED_IN`)는 옛 이벤트에서도 만든다. 건너뛴 이벤트는 `옛 스냅샷 건너뜀` 로그로 남는다.
+  시각이 같은 서로 다른 두 기록은 구분하지 못한다 — Notion의 `last_edited_time`은 분 단위라 같은 1분 안의
+  두 편집이 순서가 바뀌어 도착하면 도착 순서대로 덮어쓴다.
 
 ---
 
@@ -340,7 +347,9 @@ Notion이 첫 사례다(`docs/notion-integration.md`). 한 페이지가 수만 �
    아키타입은 프로젝트 안 충돌이 데이터 병합 사고다. 사람용 키(`HT-7`)처럼 **바뀔 수 있는
    값은 자연키로 쓰지 않는다** — 표시용 속성(`issue_key`)으로 따로 싣는다.
 5. `actor.id`가 안정적·고유한지 확인 (§actor).
-6. `occurredAt`이 실제 발생 시각인지 확인 — checkpoint 정확도가 여기 달렸다.
+6. `occurredAt`이 실제 발생 시각인지 확인 — checkpoint 정확도가 여기 달렸다. Issue·Document는 그 항목의
+   **마지막 수정 시각**이어야 한다 — ai-engine이 이 값으로 늦게 도착한 옛 기록을 가린다. 수집 시각처럼 더 늦은
+   값을 넣으면 그 뒤에 도착하는 진짜 수정이 옛 기록으로 판정돼 버려진다.
 7. `refs` 추출 패턴 기여 (이슈 키 형식 / URL 형식). URL 형식 소스는 `issueExternalRefs`로 수렴한다 — 첫 사례는 Asana.
 8. 개인정보(이름·이메일) 취급이 `docs/graph-schema.md`의 ActorAlias 규약을 따르는지 확인.
 9. 연동 해제 시 소스별 그래프 삭제가 동작하는지 확인 —
