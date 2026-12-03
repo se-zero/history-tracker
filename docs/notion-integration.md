@@ -635,6 +635,9 @@ Google Chat의 `showDeleted`와 같은 수준의 제약이다.
 resolve_actor(created_by)                       → WROTE
 upsert_document(...)                            → 노드
 chunk(body) → embed_batch(섹션들)               → replace_document_sections (전량 교체)
+                                                  ※ 노드에 저장된 occurredAt보다 이른 이벤트(늦게 도착한 옛 기록)는
+                                                    upsert_document가 속성을 쓰지 않고, 이 줄(청킹·임베딩·교체)도 건너뛴다.
+                                                    아래 누적 연결은 옛 이벤트에서도 그대로 실행한다
 refs.editors → resolve_actor → set_document_editors (누적)
 properties.parent_external_id → link_document_to_parent  (CHILD_OF, pre-node — Issue와 달리 refs가 아니다)
 refs.issueKeys / issueExternalRefs → DESCRIBED_IN(source='text', confidence=1.0)
