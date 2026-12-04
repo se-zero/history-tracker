@@ -117,6 +117,9 @@ _RANGE_INDEXES: list[tuple[str, str, list[str]]] = [
     # Issue의 사람용 키(issue_key)는 더 이상 유니크 키가 아니지만, 텍스트 링크의 실노드
     # MATCH·검색에서 여전히 issue_key로 조회한다 — 배열 스캔이 아닌 인덱스 조회용.
     ("issue_display_key",              "Issue",       ["project_id", "issue_key"]),
+    # PR 도착 시 그 번호를 남겨 둔 커밋을 찾는 조회(link_pr_to_changesets)가
+    # 프로젝트의 커밋 전체를 훑지 않게 하는 인덱스.
+    ("changeset_project_pr_number",    "ChangeSet",   ["project_id", "pr_number"]),
 ]
 
 

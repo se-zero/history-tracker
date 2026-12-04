@@ -512,18 +512,48 @@ async def link_changeset_to_issue(project_id: str, changeset_hash: str, issue_ke
 
 
 async def link_pr_to_changeset(project_id: str, pr_number: int, changeset_hash: str) -> None:
-    """CONTAINS: ChangeSet refs.prNumber 존재 시. 머지된 PR 노드가 없으면 생성하지 않음."""
+    """커밋에 PR 번호를 먼저 남기고, PR 노드가 이미 있으면 CONTAINS를 건다.
+
+    PR 노드가 없으면 만들지 않는다. 이 경우 커밋에 남긴 pr_number를 PR 도착 시
+    link_pr_to_changesets가 찾아 연결한다.
+    """
     async with get_driver().session() as session:
         await session.run(
             """
-            MATCH (pr:PullRequest {project_id: $project_id, pr_number: $pr_number})
             MATCH (c:ChangeSet {project_id: $project_id, hash: $hash})
+            SET c.pr_number = $pr_number
+            WITH c
+            MATCH (pr:PullRequest {project_id: $project_id, pr_number: $pr_number})
             MERGE (pr)-[:CONTAINS]->(c)
             """,
             project_id=project_id,
             hash=changeset_hash,
             pr_number=pr_number,
         )
+
+
+async def link_pr_to_changesets(project_id: str, pr_number: int) -> int:
+    """PR이 자기 커밋보다 늦게 도착한 경우를 위해, pr_number를 남겨 둔 커밋에 CONTAINS를 건다.
+
+    아직 연결 안 된 커밋만 세므로, PR이 먼저 온 정상 순서에서는 0이다.
+
+    Returns:
+        새로 CONTAINS가 걸린 커밋 수.
+    """
+    async with get_driver().session() as session:
+        result = await session.run(
+            """
+            MATCH (pr:PullRequest {project_id: $project_id, pr_number: $pr_number})
+            MATCH (c:ChangeSet {project_id: $project_id, pr_number: $pr_number})
+            WHERE NOT EXISTS { (pr)-[:CONTAINS]->(c) }
+            MERGE (pr)-[:CONTAINS]->(c)
+            RETURN count(c) AS linked
+            """,
+            project_id=project_id,
+            pr_number=pr_number,
+        )
+        row = await result.single()
+        return row["linked"] if row else 0
 
 
 async def link_changeset_to_pr_issues(project_id: str, pr_number: int, changeset_hash: str) -> int:
@@ -597,8 +627,9 @@ async def link_pr_changesets_to_issues(project_id: str, pr_number: int) -> int:
     모든 ChangeSet에 동일하게 연결한다.
 
     호출 시점:
-      - PR 이벤트 처리 직후 (PR.issue_keys 갱신 직후 — 기존 CONTAINS 커밋에 전파)
-      - ChangeSet 이벤트 처리 중 link_pr_to_changeset 직후 (PR이 먼저 도착했으면 새 커밋이 즉시 전파됨)
+      - PR 이벤트 처리 중 link_pr_to_changesets 직후 — 먼저 도착해 있던 커밋까지 CONTAINS가
+        걸린 상태에서 전파한다. 커밋 이벤트 경로는 단건 버전(link_changeset_to_pr_issues)을 쓴다.
+      - 기존 PR의 issue_keys 백필(graph/maintenance.py의 backfill_pr_issue_keys) 직후
 
     PR.issue_keys가 비어있거나 CONTAINS 커밋이 없으면 noop.
 

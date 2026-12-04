@@ -280,6 +280,7 @@ GitHub Commit. 실제 코드 변경 단위. merge commit은 제외한다.
 > - `files[].path` → File 노드 upsert
 > - `files[].diff` → LLM이 diffSummary 생성 → `MODIFIED` 엣지 속성으로 저장
 > - 처리 완료 후 `files[]` 배열은 Neo4j에 저장하지 않음
+> - `refs.prNumber` → 노드의 `pr_number`로 저장 — PR이 커밋보다 늦게 도착했을 때 `CONTAINS`를 거는 근거
 
 ---
 
@@ -435,7 +436,7 @@ ai-engine은 NormalizedEvent를 4개 레이어로 처리한다.
 | Layer 2 | `EDITED` (Document) | Document 이벤트마다 (누적 반영) | `refs.editors` 배열 — MERGE만 하고 지우지 않는다(ASSIGNED_TO와 반대 규약) |
 | Layer 2 | `DISCUSSED_IN` (text) | `refs.issueKey` 존재 시 | Communication의 refs |
 | Layer 2 | `TRIGGERED_BY` (text) | ChangeSet `refs.issueKey`, 또는 PR `issue_keys`를 그 PR의 CONTAINS 커밋에 전파 | ChangeSet refs + PR 제목/본문 추출 키. `source='text'`, `confidence=1.0` |
-| Layer 2 | `CONTAINS` | `refs.prNumber` 존재 시 | ChangeSet의 refs (GitHub API 기반으로 구축) |
+| Layer 2 | `CONTAINS` | `refs.prNumber` 존재 시 — 커밋 도착 때 PR 노드가 있으면 바로, 없으면 PR 도착 때 | ChangeSet의 refs (GitHub API 기반으로 구축). 번호를 커밋 노드에 `pr_number`로 남겨 두어 PR이 커밋보다 늦게 도착해도 연결한다 |
 | Layer 2 | `CHILD_OF` (Document) | `properties.parent_external_id` 존재 시 | Document의 properties (부모 page) — Issue와 달리 refs가 아니다. parent는 실키 pre-node로 선생성 |
 | Layer 2 | `DESCRIBED_IN` (text) | Document `refs.issueKeys`/`issueExternalRefs` 존재 시, **단 distinct 합이 `DOCUMENT_ISSUE_REF_LIMIT`(기본 5) 이하일 때만** | Document의 refs — 이슈 실노드 없으면 `__stub__` 폴백(issueKeys) 또는 실키 pre-node(issueExternalRefs). `source='text'`, `confidence=1.0`. 상한 초과 시 두 refs가 만드는 링크를 자르지 않고 전량 스킵(`docs/normalized-event.md`「Document 참조 상한」). 문서 링크는 `MERGE`뿐이라 삭제 의미론이 없고 Notion은 웹훅이 없어, 상한 도입 이전에 만들어진 링크는 연동을 다시 걸지 않는 한 남는다 |
 | Layer 2 | `DISCUSSED_IN` (Document, text) | Communication `refs.documentExternalRefs` 존재 시 | 대화 본문의 문서 URL. `source='text'`, confidence 없음 |

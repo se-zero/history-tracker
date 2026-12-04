@@ -242,7 +242,7 @@ Notion이 첫 사례다(`docs/notion-integration.md`). 한 페이지가 수만 �
 | `issueKeys` | string[] | PullRequest, Document | PullRequest는 머지한 모든 커밋에 이슈 연결을 전파한다. Document는 이슈로 `DESCRIBED_IN`(`source='text'`)을 건다 — 문서 한 건이 여러 이슈를 명시하는 게 흔해 복수형만 쓴다 |
 | `issueExternalRefs` | {source, externalId}[] | ChangeSet, PullRequest, Communication, Document | 이슈 키가 없는 소스(Asana 등)의 URL 참조. `(project_id, source, external_id)` **실키**로 직접 Issue pre-node를 MERGE하고(부모 참조와 동일 메커니즘, `__stub__` 센티널 불필요) 이슈로 `TRIGGERED_BY` / `DISCUSSED_IN` / `DESCRIBED_IN`(Document) text 엣지를 건다. PullRequest는 `"SOURCE:externalId"` 문자열 배열로 `issue_external_ids` 속성에 저장해 CONTAINS 커밋에 전파한다 |
 | `documentExternalRefs` | {source, externalId}[] | ChangeSet, PullRequest, Communication | **역방향** 문서 참조 — 커밋/PR/대화 텍스트에 박힌 Notion URL(§normalizer가 문서 URL 패턴에서 추출). `issueExternalRefs`와 동일한 실키 pre-node 메커니즘으로 Document를 향해 text `REFERENCE`(ChangeSet)/`DISCUSSED_IN`(Communication)를 건다. PullRequest는 `issue_external_ids`와 같은 인코딩으로 `document_external_ids` 속성에 저장해 CONTAINS 커밋에 text `REFERENCE`로 전파한다 — 실무에서 Notion 링크는 커밋 메시지보다 PR 본문에 흔하다 |
-| `prNumber` | string | ChangeSet | PR → 커밋 `CONTAINS` |
+| `prNumber` | string | ChangeSet | PR → 커밋 `CONTAINS`. 커밋 노드에 `pr_number`로도 남긴다 — PR이 커밋보다 늦게 도착하면 이 값으로 연결한다 |
 | `parentExternalId` | string | Issue | 부모의 **불변 ID** — `CHILD_OF` 매칭 키. 이 값이 있어야 링크된다. **Document는 이 refs 키를 쓰지 않는다** — `properties.parent_external_id`다(위 Document 표 참고). 같은 이름의 키가 nodeType마다 다른 곳에 있으니 새 문서 소스를 붙일 때 이 표만 보고 Document의 부모 키를 refs에 넣지 않도록 주의 |
 | `parentIssueKey` | string | Issue | 부모 pre-node의 표시 키 (노드 생성 시에만 기록) |
 | `assignees` | {id, name, email, bot}[] | Issue | 각 담당자를 Actor로 승격 후 `ASSIGNED_TO` (담당자 수만큼 엣지). `id`가 null인 항목은 발행 측에서 제외한다. `bot`은 선택(§actor) |
@@ -308,7 +308,7 @@ Notion이 첫 사례다(`docs/notion-integration.md`). 한 페이지가 수만 �
   (삼키면 영구 누락).
 - 브로커 발행은 worker의 릴레이가 1초마다 id 순으로 한다. 브로커가 거부한 행은 그 행만 빼서 간격을 늘려 가며
   혼자 재시도하므로(같은 소스의 뒤 이벤트보다 늦게 도착할 수 있다), 중복은 멱등 MERGE에, 순서 뒤바뀜은
-  소비 측의 `occurredAt` 비교(아래 소비 규약)에 기댄다.
+  소비 측의 `occurredAt` 비교와 PR·커밋 연결 규칙(아래 소비 규약)에 기댄다.
 - 큐는 프로젝트별(`history.project.<projectId>`)이고 릴레이가 배치마다 선언해 기본 익스체인지로 발행한다.
   소스는 큐 이름에 들어가지 않으므로 새 소스를 추가해도 브로커 설정이 불변이다. JSON 포맷은 이전과 동일하다.
 - checkpoint 전진 기준은 그 배치의 **최대 `occurredAt`**이며, cursor는 과거로 되돌아가지 않는다.
@@ -325,6 +325,10 @@ Notion이 첫 사례다(`docs/notion-integration.md`). 한 페이지가 수만 �
   `DESCRIBED_IN`)는 옛 이벤트에서도 만든다. 건너뛴 이벤트는 `옛 스냅샷 건너뜀` 로그로 남는다.
   시각이 같은 서로 다른 두 기록은 구분하지 못한다 — Notion의 `last_edited_time`은 분 단위라 같은 1분 안의
   두 편집이 순서가 바뀌어 도착하면 도착 순서대로 덮어쓴다.
+- PR과 그 PR의 커밋은 어느 쪽이 먼저 도착해도 결과가 같다. 커밋 이벤트는 `refs.prNumber`를 커밋 노드에
+  `pr_number`로 남기고, PR 노드가 이미 있으면 바로 `CONTAINS`를 건다. PR 이벤트는 도착했을 때 그 번호를
+  남겨 둔 커밋에 `CONTAINS`를 건 뒤 PR의 참조(`issue_keys`·`issue_external_ids`·`document_external_ids`)를
+  전파한다. 커밋이 먼저 와 있었던 경우에는 `먼저 도착한 커밋 연결` 로그가 남는다.
 
 ---
 

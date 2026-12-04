@@ -122,6 +122,7 @@ BUILDER_PUBLIC = [
     "link_document_to_communication",
     "link_changeset_to_pr_documents",
     "link_pr_changesets_to_documents",
+    "link_pr_to_changesets",
     "set_document_editors",
     "upsert_document",
     "replace_document_sections",

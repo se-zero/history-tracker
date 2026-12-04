@@ -267,7 +267,8 @@ async def _handle_changeset(event: dict, prepared: ChangesetPrepared | None = No
         await builder.link_pr_to_changeset(project_id, pr_num, hash_)
         # PR이 이미 issue_keys와 함께 도착했다면 이 커밋 '하나만' 같은 이슈에 text TRIGGERED_BY로 연결.
         # 커밋마다 PR 전체에 재전파하면 O(N²)라, 전체 전파는 PR 도착 시(_handle_pull_request)에만 한다.
-        # PR이 아직 안 도착했으면(CONTAINS 없음) noop — PR 도착 시 전체 전파가 처리한다.
+        # PR이 아직 안 도착했으면 CONTAINS가 없어 noop — 커밋에 남긴 pr_number로 PR 도착 시
+        # link_pr_to_changesets가 CONTAINS를 건 뒤 전체 전파가 처리한다.
         await builder.link_changeset_to_pr_issues(project_id, pr_num, hash_)
         await builder.link_changeset_to_pr_issue_externals(project_id, pr_num, hash_)
         await builder.link_changeset_to_pr_documents(project_id, pr_num, hash_)
@@ -337,8 +338,15 @@ async def _handle_pull_request(event: dict) -> None:
         document_external_ids=document_external_ids,
     )
 
+    # PR이 자기 커밋보다 늦게 도착하면 먼저 온 커밋은 PR 노드가 없어 CONTAINS를 못 걸고
+    # pr_number만 남겨 둔 상태다 — 여기서 연결해야 아래 전파가 대상을 찾는다.
+    if pr_number is not None:
+        linked = await builder.link_pr_to_changesets(project_id, int(pr_number))
+        if linked:
+            logger.info("PR #%s 먼저 도착한 커밋 연결: %d개 (project=%s)", pr_number, linked, project_id)
+
     # Layer 2 전파: PR에 등록된 issue_keys를 그 PR이 머지한 모든 CONTAINS 커밋에 text TRIGGERED_BY로 적용.
-    # PR이 commits보다 늦게 도착하는 케이스도 _handle_changeset 쪽에서 다시 호출되어 동일하게 처리됨.
+    # PR이 커밋보다 늦게 도착한 경우에는 바로 위 link_pr_to_changesets가 건 CONTAINS 커밋이 전파 대상이 된다.
     if pr_number is not None and issue_keys:
         propagated = await builder.link_pr_changesets_to_issues(project_id, int(pr_number))
         if propagated:
