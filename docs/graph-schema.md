@@ -280,6 +280,7 @@ GitHub Commit. 실제 코드 변경 단위. merge commit은 제외한다.
 > - `files[].path` → File 노드 upsert
 > - `files[].diff` → LLM이 diffSummary 생성 → `MODIFIED` 엣지 속성으로 저장
 > - 처리 완료 후 `files[]` 배열은 Neo4j에 저장하지 않음
+> - `refs.prNumber` → 노드의 `pr_number`로 저장 — PR이 커밋보다 늦게 도착했을 때 `CONTAINS`를 거는 근거
 
 ---
 
@@ -431,17 +432,17 @@ ai-engine은 NormalizedEvent를 4개 레이어로 처리한다.
 |--------|------|-----------|------|
 | Layer 1 | `CREATED` / `WROTE` / `AUTHORED` | 모든 이벤트 | `actor` 필드. Document의 `WROTE`도 여기(작성자=`created_by`) |
 | Layer 2 | `CHILD_OF` (Issue) | `refs.parentExternalId` 존재 시 | Issue의 refs (Sub-task → Parent). parent는 실키 pre-node로 선생성 |
-| Layer 2 | `ASSIGNED_TO` | Issue 이벤트마다 (스냅샷 반영) | `refs.assignees` 배열 — 담당자 수만큼 엣지, 배열에서 빠진 담당자는 해제, 부재·빈 배열이면 전원 해제 |
+| Layer 2 | `ASSIGNED_TO` | Issue 이벤트마다 (스냅샷 반영) | `refs.assignees` 배열 — 담당자 수만큼 엣지, 배열에서 빠진 담당자는 해제, 부재·빈 배열이면 전원 해제. 노드에 저장된 `occurredAt`보다 이른 이벤트(늦게 도착한 옛 스냅샷)는 반영하지 않는다 |
 | Layer 2 | `EDITED` (Document) | Document 이벤트마다 (누적 반영) | `refs.editors` 배열 — MERGE만 하고 지우지 않는다(ASSIGNED_TO와 반대 규약) |
 | Layer 2 | `DISCUSSED_IN` (text) | `refs.issueKey` 존재 시 | Communication의 refs |
 | Layer 2 | `TRIGGERED_BY` (text) | ChangeSet `refs.issueKey`, 또는 PR `issue_keys`를 그 PR의 CONTAINS 커밋에 전파 | ChangeSet refs + PR 제목/본문 추출 키. `source='text'`, `confidence=1.0` |
-| Layer 2 | `CONTAINS` | `refs.prNumber` 존재 시 | ChangeSet의 refs (GitHub API 기반으로 구축) |
+| Layer 2 | `CONTAINS` | `refs.prNumber` 존재 시 — 커밋 도착 때 PR 노드가 있으면 바로, 없으면 PR 도착 때 | ChangeSet의 refs (GitHub API 기반으로 구축). 번호를 커밋 노드에 `pr_number`로 남겨 두어 PR이 커밋보다 늦게 도착해도 연결한다 |
 | Layer 2 | `CHILD_OF` (Document) | `properties.parent_external_id` 존재 시 | Document의 properties (부모 page) — Issue와 달리 refs가 아니다. parent는 실키 pre-node로 선생성 |
 | Layer 2 | `DESCRIBED_IN` (text) | Document `refs.issueKeys`/`issueExternalRefs` 존재 시, **단 distinct 합이 `DOCUMENT_ISSUE_REF_LIMIT`(기본 5) 이하일 때만** | Document의 refs — 이슈 실노드 없으면 `__stub__` 폴백(issueKeys) 또는 실키 pre-node(issueExternalRefs). `source='text'`, `confidence=1.0`. 상한 초과 시 두 refs가 만드는 링크를 자르지 않고 전량 스킵(`docs/normalized-event.md`「Document 참조 상한」). 문서 링크는 `MERGE`뿐이라 삭제 의미론이 없고 Notion은 웹훅이 없어, 상한 도입 이전에 만들어진 링크는 연동을 다시 걸지 않는 한 남는다 |
 | Layer 2 | `DISCUSSED_IN` (Document, text) | Communication `refs.documentExternalRefs` 존재 시 | 대화 본문의 문서 URL. `source='text'`, confidence 없음 |
 | Layer 2 | `REFERENCE` (ChangeSet→Document, text) | ChangeSet `refs.documentExternalRefs`, 또는 PR `document_external_ids`를 그 PR의 CONTAINS 커밋에 전파 | ChangeSet refs + PR 제목/본문 추출 URL. `source='text'`, `confidence=1.0` — REFERENCE의 첫 text 경로(N0가 `source` 필드를 선행 도입) |
 | Layer 3 | `MODIFIED` | ChangeSet 이벤트 | `files[].path` + LLM diffSummary; 임베딩은 MODIFIED 엣지 속성으로 저장 |
-| Layer 3 | `PART_OF` | Document 이벤트 | `body`를 heading 경계로 청킹(`DocumentSection`) + 배치 임베딩; 재수집 시 섹션 전량 교체, 엣지 속성 없음 |
+| Layer 3 | `PART_OF` | Document 이벤트 | `body`를 heading 경계로 청킹(`DocumentSection`) + 배치 임베딩; 재수집 시 섹션 전량 교체, 엣지 속성 없음. 노드에 저장된 `occurredAt`보다 이른 이벤트(늦게 도착한 옛 스냅샷)는 섹션을 교체하지 않는다 |
 | Layer 4 | `REFERENCE` (semantic, ChangeSet→Communication) | 배치 처리 | `MODIFIED.embedding` ↔ `Communication.embedding` 코사인 유사도 ≥ 0.44 (기본값), 시간 범위 ±5일. `source='semantic'` |
 | Layer 4 | `DISCUSSED_IN` (시맨틱) | 배치 처리 | `Issue.embedding` ↔ `Communication.embedding` 코사인 유사도 ≥ 0.48 (기본값), 이슈 생애 윈도우 `[createdAt-4d, closedAt+3d / 진행중이면 now]` |
 | Layer 4 | `TRIGGERED_BY` (시맨틱) | 배치 처리 | `Issue.embedding` ↔ `MODIFIED.embedding` 코사인 유사도 ≥ 0.34 (기본값). 비대칭 시간 윈도우 `[createdAt-1d, closedAt+3d / 진행중이면 now]`, ChangeSet당 top-1, text 엣지 있는 커밋은 제외 |

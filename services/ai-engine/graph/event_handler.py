@@ -267,7 +267,8 @@ async def _handle_changeset(event: dict, prepared: ChangesetPrepared | None = No
         await builder.link_pr_to_changeset(project_id, pr_num, hash_)
         # PR이 이미 issue_keys와 함께 도착했다면 이 커밋 '하나만' 같은 이슈에 text TRIGGERED_BY로 연결.
         # 커밋마다 PR 전체에 재전파하면 O(N²)라, 전체 전파는 PR 도착 시(_handle_pull_request)에만 한다.
-        # PR이 아직 안 도착했으면(CONTAINS 없음) noop — PR 도착 시 전체 전파가 처리한다.
+        # PR이 아직 안 도착했으면 CONTAINS가 없어 noop — 커밋에 남긴 pr_number로 PR 도착 시
+        # link_pr_to_changesets가 CONTAINS를 건 뒤 전체 전파가 처리한다.
         await builder.link_changeset_to_pr_issues(project_id, pr_num, hash_)
         await builder.link_changeset_to_pr_issue_externals(project_id, pr_num, hash_)
         await builder.link_changeset_to_pr_documents(project_id, pr_num, hash_)
@@ -337,8 +338,15 @@ async def _handle_pull_request(event: dict) -> None:
         document_external_ids=document_external_ids,
     )
 
+    # PR이 자기 커밋보다 늦게 도착하면 먼저 온 커밋은 PR 노드가 없어 CONTAINS를 못 걸고
+    # pr_number만 남겨 둔 상태다 — 여기서 연결해야 아래 전파가 대상을 찾는다.
+    if pr_number is not None:
+        linked = await builder.link_pr_to_changesets(project_id, int(pr_number))
+        if linked:
+            logger.info("PR #%s 먼저 도착한 커밋 연결: %d개 (project=%s)", pr_number, linked, project_id)
+
     # Layer 2 전파: PR에 등록된 issue_keys를 그 PR이 머지한 모든 CONTAINS 커밋에 text TRIGGERED_BY로 적용.
-    # PR이 commits보다 늦게 도착하는 케이스도 _handle_changeset 쪽에서 다시 호출되어 동일하게 처리됨.
+    # PR이 커밋보다 늦게 도착한 경우에는 바로 위 link_pr_to_changesets가 건 CONTAINS 커밋이 전파 대상이 된다.
     if pr_number is not None and issue_keys:
         propagated = await builder.link_pr_changesets_to_issues(project_id, int(pr_number))
         if propagated:
@@ -351,6 +359,17 @@ async def _handle_pull_request(event: dict) -> None:
         propagated_documents = await builder.link_pr_changesets_to_documents(project_id, int(pr_number))
         if propagated_documents:
             logger.info("PR #%s documentExternalRefs REFERENCE 전파: %d개 갱신", pr_number, propagated_documents)
+
+
+def _log_stale_snapshot(
+    project_id: str, source: str, node_type: str, external_id: str,
+    event_occurred_at: str, stored_occurred_at: str | None,
+) -> None:
+    # 운영자가 이 고정 문구로 건수를 센다 — 문구를 바꾸지 않는다.
+    logger.info(
+        "옛 스냅샷 건너뜀: project=%s source=%s nodeType=%s external_id=%s eventOccurredAt=%s storedOccurredAt=%s",
+        project_id, source, node_type, external_id, event_occurred_at, stored_occurred_at,
+    )
 
 
 async def _handle_issue(event: dict) -> None:
@@ -376,7 +395,7 @@ async def _handle_issue(event: dict) -> None:
     resolved  = await resolve_actor(actor, source, make_neo4j_actor_store(project_id), event)
     embedding = await embed_text(f"{title}\n\n{body}")
 
-    await builder.upsert_issue(
+    snapshot = await builder.upsert_issue(
         project_id=project_id,
         source=source,
         external_id=external_id,
@@ -409,22 +428,26 @@ async def _handle_issue(event: dict) -> None:
             project_id, source, external_id, parent_external_id, refs.get("parentIssueKey"),
         )
 
-    # Layer 2: Jira assignees → ASSIGNED_TO
-    # 담당자도 작성자와 동일하게 resolve_actor를 거쳐 Actor로 승격한다 (이름 문자열을
-    # Issue 속성에 저장하지 않기 위함). 순차 처리는 작성자 resolve와 같은 이유(Actor MERGE
-    # 경합 회피) — consumer가 project 단위로 직렬 처리되므로 순차라도 병목이 되지 않는다.
-    # 이슈 이벤트는 최신 스냅샷이므로 refs.assignees가 없거나 비어 있으면 담당자 전원 해제다.
-    assignee_uuids = []
-    for assignee in refs.get("assignees") or []:
-        assigned = await resolve_actor(
-            # bot을 함께 넘긴다 — Linear 봇의 주 유입로가 담당자(AI 에이전트 할당)라,
-            # 여기서 떨어뜨리면 봇 담당자가 사람 동일인 매칭을 타 격리가 뚫린다.
-            {"id": assignee.get("id"), "name": assignee.get("name"), "email": assignee.get("email"),
-             "bot": assignee.get("bot")},
-            source, make_neo4j_actor_store(project_id), event,
-        )
-        assignee_uuids.append(assigned["uuid"])
-    await builder.set_issue_assignees(project_id, source, external_id, assignee_uuids)
+    # 담당자 목록은 교체형이라 옛 스냅샷이 새 목록을 되돌리면 안 된다 — resolve도 하지 않는다.
+    if snapshot.applied:
+        # Layer 2: Jira assignees → ASSIGNED_TO
+        # 담당자도 작성자와 동일하게 resolve_actor를 거쳐 Actor로 승격한다 (이름 문자열을
+        # Issue 속성에 저장하지 않기 위함). 순차 처리는 작성자 resolve와 같은 이유(Actor MERGE
+        # 경합 회피) — consumer가 project 단위로 직렬 처리되므로 순차라도 병목이 되지 않는다.
+        # 이슈 이벤트는 최신 스냅샷이므로 refs.assignees가 없거나 비어 있으면 담당자 전원 해제다.
+        assignee_uuids = []
+        for assignee in refs.get("assignees") or []:
+            assigned = await resolve_actor(
+                # bot을 함께 넘긴다 — Linear 봇의 주 유입로가 담당자(AI 에이전트 할당)라,
+                # 여기서 떨어뜨리면 봇 담당자가 사람 동일인 매칭을 타 격리가 뚫린다.
+                {"id": assignee.get("id"), "name": assignee.get("name"), "email": assignee.get("email"),
+                 "bot": assignee.get("bot")},
+                source, make_neo4j_actor_store(project_id), event,
+            )
+            assignee_uuids.append(assigned["uuid"])
+        await builder.set_issue_assignees(project_id, source, external_id, assignee_uuids)
+    else:
+        _log_stale_snapshot(project_id, source, "Issue", external_id, occurred_at, snapshot.stored_occurred_at)
 
 
 async def _handle_document(event: dict) -> None:
@@ -447,7 +470,7 @@ async def _handle_document(event: dict) -> None:
     logger.debug("Document 수신: external_id=%s", external_id)
 
     resolved = await resolve_actor(actor, source, make_neo4j_actor_store(project_id), event)
-    await builder.upsert_document(
+    snapshot = await builder.upsert_document(
         project_id=project_id,
         source=source,
         external_id=external_id,
@@ -463,31 +486,36 @@ async def _handle_document(event: dict) -> None:
         actor_uuid=resolved["uuid"],
     )
 
-    sections = chunk_document(title, body)
-    # heading_path는 heading 하나만 지나도 문서 제목을 잃는다(예: "배경") — 그 표시 라벨은
-    # 그대로 두고, 임베딩 입력에만 문서 제목을 매 섹션 앞에 별도로 보탠다. 그러지 않으면
-    # "배경"·"개요" 같은 흔한 소제목이 문서 정체성 없이 벡터 공간에서 서로 뭉친다.
-    # document_title 계산은 chunk_document 내부 규칙(공백 제목 → "제목 없는 문서")과 맞춘다.
-    document_title = title.strip() or "제목 없는 문서"
-    embeddings = await embed_batch([
-        f"{document_title}\n\n{section.text}" if section.heading_path == document_title
-        else f"{document_title}\n{section.heading_path}\n\n{section.text}"
-        for section in sections
-    ]) if sections else []
-    await builder.replace_document_sections(
-        project_id=project_id,
-        source=source,
-        document_external_id=external_id,
-        sections=[
-            {
-                "ordinal": ordinal,
-                "heading_path": section.heading_path,
-                "text": section.text,
-                "embedding": embedding,
-            }
-            for ordinal, (section, embedding) in enumerate(zip(sections, embeddings))
-        ],
-    )
+    # 섹션은 전량 교체형이라 옛 스냅샷이 새 본문의 섹션을 되돌리면 안 된다. 아래 누적형 쓰기는
+    # 옛 이벤트라도 실행해야 도착 순서와 무관하게 최종 그래프가 같다.
+    if snapshot.applied:
+        sections = chunk_document(title, body)
+        # heading_path는 heading 하나만 지나도 문서 제목을 잃는다(예: "배경") — 그 표시 라벨은
+        # 그대로 두고, 임베딩 입력에만 문서 제목을 매 섹션 앞에 별도로 보탠다. 그러지 않으면
+        # "배경"·"개요" 같은 흔한 소제목이 문서 정체성 없이 벡터 공간에서 서로 뭉친다.
+        # document_title 계산은 chunk_document 내부 규칙(공백 제목 → "제목 없는 문서")과 맞춘다.
+        document_title = title.strip() or "제목 없는 문서"
+        embeddings = await embed_batch([
+            f"{document_title}\n\n{section.text}" if section.heading_path == document_title
+            else f"{document_title}\n{section.heading_path}\n\n{section.text}"
+            for section in sections
+        ]) if sections else []
+        await builder.replace_document_sections(
+            project_id=project_id,
+            source=source,
+            document_external_id=external_id,
+            sections=[
+                {
+                    "ordinal": ordinal,
+                    "heading_path": section.heading_path,
+                    "text": section.text,
+                    "embedding": embedding,
+                }
+                for ordinal, (section, embedding) in enumerate(zip(sections, embeddings))
+            ],
+        )
+    else:
+        _log_stale_snapshot(project_id, source, "Document", external_id, occurred_at, snapshot.stored_occurred_at)
 
     # editors는 마지막 편집자 스냅샷이지만 Document의 EDITED는 누적 관계다.
     editor_uuids = []

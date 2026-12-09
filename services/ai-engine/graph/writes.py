@@ -7,6 +7,7 @@ NormalizedEvent 단위 그래프 쓰기 — upsert + 참조 엣지 (수집 쓰�
 - Layer 3: MODIFIED 엣지 (ChangeSet -> File, diffSummary + embedding)
 """
 
+from dataclasses import dataclass
 from typing import Optional
 
 from graph.driver import get_driver
@@ -188,6 +189,25 @@ async def upsert_pull_request(
         )
 
 
+@dataclass(frozen=True)
+class SnapshotWrite:
+    """스냅샷(Issue·Document) upsert 결과.
+
+    applied=False: 노드에 저장된 occurredAt보다 이벤트가 이르다 — 옛 이벤트라 속성을 쓰지 않았다.
+    stored_occurred_at: 판정 시점에 노드에 저장돼 있던 시각(없었으면 None).
+    """
+
+    applied: bool
+    stored_occurred_at: Optional[str]
+
+
+def _snapshot_write(record) -> SnapshotWrite:
+    # Actor가 없으면 MATCH가 0행이라 아무것도 쓰지 않는다 — 뒤 단계가 지금까지처럼 그대로 돌도록 applied=True로 둔다.
+    if record is None:
+        return SnapshotWrite(applied=True, stored_occurred_at=None)
+    return SnapshotWrite(applied=record["applied"], stored_occurred_at=record["stored_occurred_at"])
+
+
 async def upsert_issue(
     *,
     project_id: str,
@@ -205,7 +225,7 @@ async def upsert_issue(
     closed_at: Optional[str] = None,
     actor_uuid: str,
     embedding: list[float],
-) -> None:
+) -> SnapshotWrite:
     """Issue 노드 upsert.
 
     MERGE 키는 (project_id, source, external_id) — Jira issue id(external_id)는 불변이라
@@ -223,28 +243,39 @@ async def upsert_issue(
 
     embedding은 실패 시 빈 리스트가 오는데, 그때는 기존 i.embedding을 보존한다 —
     재수집이 정상 임베딩을 지우지 않도록. (구멍은 backfill_issue_embeddings가 채운다.)
+
+    옛 스냅샷 가드: 이슈 이벤트는 "그 시점의 전체 상태"인데 재시도로 옛 이벤트가 새 이벤트보다
+    늦게 올 수 있어, 노드에 저장된 occurredAt보다 이벤트가 이르면 속성을 쓰지 않는다.
+    같은 시각은 저장한다 — 속성 저장 뒤 담당자 쓰기에서 실패한 이벤트의 재시도가 이 경우라,
+    건너뛰면 담당자가 영영 안 써진다. 저장된 시각이 없으면(처음 보는 노드, 부모 링크가 미리 만든
+    빈 노드) 비교할 수 없으므로 저장한다. 작성자 연결은 누적 쓰기라 옛 이벤트에서도 실행한다.
     """
     async with get_driver().session() as session:
-        await session.run(
+        result = await session.run(
             """
             MATCH (a:Actor {uuid: $actor_uuid})
             MERGE (i:Issue {project_id: $project_id, source: $source, external_id: $external_id})
-            SET i.issue_key = $issue_key,
-                i.title = $title,
-                i.body = $body,
-                i.status = $status,
-                i.status_category = $status_category,
-                i.issue_type = $issue_type,
-                i.priority = $priority,
-                i.occurredAt = datetime($occurred_at),
-                i.createdAt  = CASE WHEN $created_at IS NOT NULL THEN datetime($created_at) ELSE null END,
-                i.embedding  = CASE WHEN size($embedding) > 0 THEN $embedding ELSE i.embedding END,
-                i.closedAt   = CASE
-                                  WHEN $closed_at IS NOT NULL THEN datetime($closed_at)
-                                  WHEN $status_category = $closed_category THEN i.closedAt
-                                  ELSE null
-                               END
+            WITH a, i, i.occurredAt AS stored_at,
+                 coalesce(i.occurredAt <= datetime($occurred_at), true) AS applied
+            FOREACH (_ IN CASE WHEN applied THEN [1] ELSE [] END |
+                SET i.issue_key = $issue_key,
+                    i.title = $title,
+                    i.body = $body,
+                    i.status = $status,
+                    i.status_category = $status_category,
+                    i.issue_type = $issue_type,
+                    i.priority = $priority,
+                    i.occurredAt = datetime($occurred_at),
+                    i.createdAt  = CASE WHEN $created_at IS NOT NULL THEN datetime($created_at) ELSE null END,
+                    i.embedding  = CASE WHEN size($embedding) > 0 THEN $embedding ELSE i.embedding END,
+                    i.closedAt   = CASE
+                                      WHEN $closed_at IS NOT NULL THEN datetime($closed_at)
+                                      WHEN $status_category = $closed_category THEN i.closedAt
+                                      ELSE null
+                                   END
+            )
             MERGE (a)-[:CREATED]->(i)
+            RETURN applied, toString(stored_at) AS stored_occurred_at
             """,
             actor_uuid=actor_uuid,
             project_id=project_id,
@@ -263,6 +294,8 @@ async def upsert_issue(
             closed_category=STATUS_CATEGORY_CLOSED,
             embedding=embedding,
         )
+        record = await result.single()
+    return _snapshot_write(record)
 
 
 async def upsert_communication(
@@ -329,26 +362,35 @@ async def upsert_document(
     parent_type: str,
     parent_external_id: Optional[str],
     actor_uuid: str,
-) -> None:
+) -> SnapshotWrite:
     """Document 노드 upsert와 작성자 WROTE 연결.
 
     page id는 제목·URL과 달리 불변이므로 `(project_id, source, external_id)`를 MERGE 키로
     쓴다. Document 자체에는 embedding을 저장하지 않는다 — 긴 본문의 검색 벡터는
     DocumentSection에만 둔다.
+
+    옛 스냅샷 가드: 노드에 저장된 occurredAt보다 이벤트가 이르면 재시도로 늦게 온 옛 상태이므로
+    속성을 쓰지 않는다. 같은 시각은 저장한다(속성 저장 뒤 후속 쓰기에서 실패한 이벤트의 재시도가
+    이 경우다). 저장된 시각이 없으면(부모 링크가 미리 만든 빈 노드 포함) 비교할 수 없어 저장한다.
     """
     async with get_driver().session() as session:
-        await session.run(
+        result = await session.run(
             """
             MATCH (a:Actor {uuid: $actor_uuid})
             MERGE (d:Document {project_id: $project_id, source: $source, external_id: $external_id})
-            SET d.title = $title,
-                d.body = $body,
-                d.url = $url,
-                d.occurredAt = datetime($occurred_at),
-                d.createdAt = CASE WHEN $created_at IS NOT NULL THEN datetime($created_at) ELSE null END,
-                d.parent_type = $parent_type,
-                d.parent_external_id = $parent_external_id
+            WITH a, d, d.occurredAt AS stored_at,
+                 coalesce(d.occurredAt <= datetime($occurred_at), true) AS applied
+            FOREACH (_ IN CASE WHEN applied THEN [1] ELSE [] END |
+                SET d.title = $title,
+                    d.body = $body,
+                    d.url = $url,
+                    d.occurredAt = datetime($occurred_at),
+                    d.createdAt = CASE WHEN $created_at IS NOT NULL THEN datetime($created_at) ELSE null END,
+                    d.parent_type = $parent_type,
+                    d.parent_external_id = $parent_external_id
+            )
             MERGE (a)-[:WROTE]->(d)
+            RETURN applied, toString(stored_at) AS stored_occurred_at
             """,
             actor_uuid=actor_uuid,
             project_id=project_id,
@@ -362,6 +404,8 @@ async def upsert_document(
             parent_type=parent_type,
             parent_external_id=parent_external_id,
         )
+        record = await result.single()
+    return _snapshot_write(record)
 
 
 async def replace_document_sections(
@@ -468,18 +512,48 @@ async def link_changeset_to_issue(project_id: str, changeset_hash: str, issue_ke
 
 
 async def link_pr_to_changeset(project_id: str, pr_number: int, changeset_hash: str) -> None:
-    """CONTAINS: ChangeSet refs.prNumber 존재 시. 머지된 PR 노드가 없으면 생성하지 않음."""
+    """커밋에 PR 번호를 먼저 남기고, PR 노드가 이미 있으면 CONTAINS를 건다.
+
+    PR 노드가 없으면 만들지 않는다. 이 경우 커밋에 남긴 pr_number를 PR 도착 시
+    link_pr_to_changesets가 찾아 연결한다.
+    """
     async with get_driver().session() as session:
         await session.run(
             """
-            MATCH (pr:PullRequest {project_id: $project_id, pr_number: $pr_number})
             MATCH (c:ChangeSet {project_id: $project_id, hash: $hash})
+            SET c.pr_number = $pr_number
+            WITH c
+            MATCH (pr:PullRequest {project_id: $project_id, pr_number: $pr_number})
             MERGE (pr)-[:CONTAINS]->(c)
             """,
             project_id=project_id,
             hash=changeset_hash,
             pr_number=pr_number,
         )
+
+
+async def link_pr_to_changesets(project_id: str, pr_number: int) -> int:
+    """PR이 자기 커밋보다 늦게 도착한 경우를 위해, pr_number를 남겨 둔 커밋에 CONTAINS를 건다.
+
+    아직 연결 안 된 커밋만 세므로, PR이 먼저 온 정상 순서에서는 0이다.
+
+    Returns:
+        새로 CONTAINS가 걸린 커밋 수.
+    """
+    async with get_driver().session() as session:
+        result = await session.run(
+            """
+            MATCH (pr:PullRequest {project_id: $project_id, pr_number: $pr_number})
+            MATCH (c:ChangeSet {project_id: $project_id, pr_number: $pr_number})
+            WHERE NOT EXISTS { (pr)-[:CONTAINS]->(c) }
+            MERGE (pr)-[:CONTAINS]->(c)
+            RETURN count(c) AS linked
+            """,
+            project_id=project_id,
+            pr_number=pr_number,
+        )
+        row = await result.single()
+        return row["linked"] if row else 0
 
 
 async def link_changeset_to_pr_issues(project_id: str, pr_number: int, changeset_hash: str) -> int:
@@ -553,8 +627,9 @@ async def link_pr_changesets_to_issues(project_id: str, pr_number: int) -> int:
     모든 ChangeSet에 동일하게 연결한다.
 
     호출 시점:
-      - PR 이벤트 처리 직후 (PR.issue_keys 갱신 직후 — 기존 CONTAINS 커밋에 전파)
-      - ChangeSet 이벤트 처리 중 link_pr_to_changeset 직후 (PR이 먼저 도착했으면 새 커밋이 즉시 전파됨)
+      - PR 이벤트 처리 중 link_pr_to_changesets 직후 — 먼저 도착해 있던 커밋까지 CONTAINS가
+        걸린 상태에서 전파한다. 커밋 이벤트 경로는 단건 버전(link_changeset_to_pr_issues)을 쓴다.
+      - 기존 PR의 issue_keys 백필(graph/maintenance.py의 backfill_pr_issue_keys) 직후
 
     PR.issue_keys가 비어있거나 CONTAINS 커밋이 없으면 noop.
 

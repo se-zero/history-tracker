@@ -284,6 +284,7 @@ class HandlePullRequestIssueExternalRefsTest(unittest.TestCase):
         upsert_pr_mock = AsyncMock()
         propagate_mock = AsyncMock(return_value=propagate_return)
         with patch("graph.event_handler.builder.upsert_pull_request", upsert_pr_mock), \
+             patch("graph.event_handler.builder.link_pr_to_changesets", AsyncMock(return_value=0)), \
              patch("graph.event_handler.builder.link_pr_changesets_to_issues", AsyncMock(return_value=0)), \
              patch("graph.event_handler.builder.link_pr_changesets_to_issue_externals", propagate_mock), \
              patch("graph.event_handler.resolve_actor", AsyncMock(return_value={"uuid": "author-uuid"})), \
